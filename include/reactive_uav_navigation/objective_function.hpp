@@ -5,144 +5,129 @@
 //     G(v) = alpha * Heading(v) + beta * Dist(v) + gamma * Vel(v)
 //     v*   = argmax over candidates of G(v)
 //
-// This header only combines the three terms and picks the best candidate.
+// ObjectiveFunction combines the three terms and picks the best candidate.
 // The terms themselves are computed elsewhere:
-//   Heading(v)  -> heading function (not yet in the repo)
-//   Dist(v)     -> DistanceFunction::computeDistance()   (distance_function.hpp)
-//   Vel(v)      -> velocity()                              (velocity.cpp)
-// Each term must already be normalized to [0, 1].
+//   Heading(v)  -> HeadingFunction::computeHeading()      (heading_function.hpp)
+//   Dist(v)     -> DistanceFunction::computeDistance()    (distance_function.hpp)
+//   Vel(v)      -> VelocityFunction::computeVelocity()    (velocity_function.hpp)
 //
-// Typical use in ReactiveNavigator::control_loop():
+// Use in ReactiveNavigator::control_loop(), once per control cycle:
 //
-//     std::vector<Candidate> candidates;
-//     for (each candidate velocity v from the dynamic window) {
-//         Candidate c;
-//         c.vx = ...; c.vy = ...; c.vz = ...; c.wz = ...;
-//         c.heading = heading(...);
-//         c.dist    = distanceCalc.computeDistance(...);
-//         c.vel     = velocity(...);
-//         candidates.push_back(c);
-//     }
-//     BestCandidate best = selectBestVelocity(candidates, weights);
-//     if (!best.found) { /* BLOCKED: publish zero velocity */ }
-//     else { cmd.linear.x = best.candidate.vx; ... }
+//     objective_function_->setGoal(target);
+//     objective_function_->setMaxSpeed(max forward speed of Vs);
+//     BestVelocity best = objective_function_->selectBest(vr);
+//     if (!best.can_move) { /* BLOCKED: publish zero velocity */ }
+//     else { /* publish best.velocity */ }
 //
 // Conventions match distance_function.hpp: velocities in m/s, yaw rate in rad/s.
 
+
 #pragma once
 
-#include <algorithm>
-#include <cmath>
-#include <cstddef>
-#include <stdexcept>
-#include <string>
+#include <memory>
 #include <vector>
 
-namespace reactive_uav_navigation {
+#include <geometry_msgs/msg/point.hpp>
 
-// Weights of the objective function.
-//
-// Defaults are the values recommended in the paper (Table 2). The paper's
-// constraints (eqs. 12, 23, 25) are enforced by validate():
-//   alpha + beta + gamma = 1   (keeps G(v) in [0, 1])
-//   beta > alpha               (avoiding obstacles beats staying on course)
-//   beta > gamma               (avoiding obstacles beats going fast)
-struct ObjectiveWeights {
-    double alpha = 0.3;  // weight of Heading(v)
-    double beta = 0.6;   // weight of Dist(v)
-    double gamma = 0.1;  // weight of Vel(v)
+#include "reactive_uav_navigation/common.hpp"
+#include "reactive_uav_navigation/drone_state.hpp"
 
-    // Throws std::invalid_argument if the weights are unusable.
-    void validate() const {
-        if (alpha < 0.0 || beta < 0.0 || gamma < 0.0) {
-            throw std::invalid_argument("objective weights must be non-negative");
-        }
-        constexpr double kTol = 1e-6;
-        if (std::fabs(alpha + beta + gamma - 1.0) > kTol) {
-            throw std::invalid_argument(
-                "alpha + beta + gamma must equal 1 (got " +
-                std::to_string(alpha + beta + gamma) + ")");
-        }
-        if (!(beta > alpha)) {
-            throw std::invalid_argument("beta must be greater than alpha");
-        }
-        if (!(beta > gamma)) {
-            throw std::invalid_argument("beta must be greater than gamma");
-        }
-    }
+class HeadingFunction;
+class VelocityFunction;
+
+namespace reactive_uav_navigation
+{
+
+class DistanceFunction;
+
+// The three terms of G(v) for one candidate, each clamped to [0, 1], and their
+// weighted sum. Kept together so the chosen velocity's individual scores can be
+// passed on (e.g. distance -> NavInputs::chosen_dist) or logged.
+struct ObjectiveScores {
+    double heading = 0.0;   // Heading(v)
+    double distance = 0.0;  // Dist(v)
+    double velocity = 0.0;  // Vel(v)
+    double total = 0.0;     // G(v) = alpha*heading + beta*distance + gamma*velocity
 };
 
-// One candidate velocity together with its three normalized term values.
-// The velocity fields are carried along untouched so the winner can be
-// published directly; this header never reads them.
-struct Candidate {
-    // Candidate velocity (as produced by the dynamic-window sampler)
-    double vx = 0.0;  // m/s
-    double vy = 0.0;  // m/s
-    double vz = 0.0;  // m/s
-    double wz = 0.0;  // yaw rate, rad/s
-
-    // Normalized objective terms, each in [0, 1]
-    double heading = 0.0;  // Heading(v)
-    double dist = 0.0;     // Dist(v)
-    double vel = 0.0;      // Vel(v)
+// The winner of one control cycle.
+struct BestVelocity {
+    bool found = false;         // false when there was no candidate to choose from
+    bool can_move = false;      // false when every safe candidate only hovers or turns on the spot
+    CandidateVelocity velocity; // the chosen [vx, vz, wz]
+    ObjectiveScores scores;     // its Heading, Dist and Vel scores and G(v)
 };
 
-// Result of selectBestVelocity().
-struct BestCandidate {
-    bool found = false;     // false -> no usable candidate: report BLOCKED, publish zero
-    std::size_t index = 0;  // position of the winner in the input vector
-    double score = 0.0;     // G(v) of the winner
-    Candidate candidate;    // the winner itself (velocity + term values)
+class ObjectiveFunction
+{
+public:
+
+    // Constructor accepts the existing drone state.
+    ObjectiveFunction(
+        const DroneState& drone_state,
+        const geometry_msgs::msg::Point& goal,
+        DistanceFunction& distance_function
+    );
+
+    // Defined in objective_function.cpp, where HeadingFunction, DistanceFunction
+    // and VelocityFunction are complete types (required by std::unique_ptr).
+    ~ObjectiveFunction();
+    
+    void setGoal(const geometry_msgs::msg::Point& goal);
+
+    // Sets the largest forward speed a candidate can have (the Vs limit),
+    // used to normalize Vel(v).
+    void setMaxSpeed(double vel_max);
+
+    // Scores every candidate and returns the one with the highest G(v).
+    // Candidates with a NaN score are skipped; ties go to the first.
+    // If the waypoint is behind the drone or outside the camera's view,
+    // returns a turn on the spot toward it instead.
+    BestVelocity selectBest(const std::vector<CandidateVelocity>& candidates);
+
+    // Calculates the maximum vertical error for the candidate set.
+    void prepareCandidates(
+        const std::vector<CandidateVelocity>& candidates
+    );
+
+    // Calculates Heading, Dist and Vel for one candidate velocity, and G(v).
+    ObjectiveScores computeScores(const CandidateVelocity& candidate);
+
+    // Calculates the combined score for one candidate velocity.
+    // Same as computeScores(candidate).total.
+    double computeObjective(const CandidateVelocity& candidate);
+
+private:
+
+    // +1 if the drone must first turn left on the spot because the waypoint
+    // is behind it or outside the camera's view, -1 for a right turn, 0 if
+    // the waypoint is in front and in view.
+    double turnDirectionToGoal() const;
+
+    // Scoring functions
+    std::unique_ptr<HeadingFunction> heading_function_;
+    std::unique_ptr<VelocityFunction> velocity_function_;
+
+    // Shared with the velocity admissibility check so both use the same
+    // obstacle points.
+    DistanceFunction& distance_function_;
+
+    // Reference to existing drone state
+    const DroneState& drone_state_;
+
+    // Objective weights
+    const double alpha_ = 0.3;
+    const double beta_ = 0.6;
+    const double gamma_ = 0.1;
+
+    // Used to normalize vertical heading scores
+    double max_z_error_ = 0.0;
+
+    // Used to normalize velocity scores
+    double vel_max_ = 0.3;
+
+    // The waypoint the drone is heading for
+    geometry_msgs::msg::Point goal_;
 };
 
-// G(v) = alpha * heading + beta * dist + gamma * vel.
-//
-// Term values are clamped to [0, 1] so a slightly out-of-range input (e.g.
-// floating-point noise from a term function) cannot dominate the sum.
-// Returns NaN if any term is NaN, so the caller can skip that candidate.
-inline double computeObjective(double heading, double dist, double vel,
-                               const ObjectiveWeights& w) {
-    if (std::isnan(heading) || std::isnan(dist) || std::isnan(vel)) {
-        return std::nan("");
-    }
-    heading = std::clamp(heading, 0.0, 1.0);
-    dist = std::clamp(dist, 0.0, 1.0);
-    vel = std::clamp(vel, 0.0, 1.0);
-    return w.alpha * heading + w.beta * dist + w.gamma * vel;
-}
-
-inline double computeObjective(const Candidate& c, const ObjectiveWeights& w) {
-    return computeObjective(c.heading, c.dist, c.vel, w);
-}
-
-// Scores every candidate and returns the one with the highest G(v).
-//
-//   - Candidates with a NaN term are skipped.
-//   - Ties go to the candidate that appears first in the vector.
-//   - If the vector is empty, or every candidate was skipped, returns
-//     found = false. The caller should then treat the drone as BLOCKED and
-//     publish a zero velocity rather than an unsafe command.
-//
-// `candidates` should contain only admissible velocities (those that pass the
-// braking-distance check, paper eq. 9); filtering happens before this call.
-inline BestCandidate selectBestVelocity(const std::vector<Candidate>& candidates,
-                                        const ObjectiveWeights& w) {
-    w.validate();
-    BestCandidate best;
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-        const double g = computeObjective(candidates[i], w);
-        if (std::isnan(g)) {
-            continue;
-        }
-        if (!best.found || g > best.score) {
-            best.found = true;
-            best.index = i;
-            best.score = g;
-            best.candidate = candidates[i];
-        }
-    }
-    return best;
-}
-
-}  // namespace reactive_uav_navigation
+} // namespace reactive_uav_navigation
